@@ -50,7 +50,7 @@ button:disabled{opacity:.55;cursor:wait}
 </div>
 <label class="check"><input id="rotate" type="checkbox" checked> Allow 90° rotation</label>
 <label class="upload">CMYK output profile <input id="icc" type="file" accept=".icc,.icm"></label>
-<p class="hint" id="iccName">Use the same CMYK profile as your Photoshop document.</p>
+<p class="hint" id="iccName">Use your Photoshop CMYK profile. SWOP v2 uses calibrated RGB shadow compensation.</p>
 <h2>Artwork</h2>
 <label class="upload">Add artwork <input id="files" type="file" accept="image/jpeg,image/png,image/webp" multiple></label>
 <p class="hint">JPG, PNG or WebP. Review the print dimensions before arranging.</p>
@@ -1463,12 +1463,15 @@ function makeRGBConverter(profile) {
   });
   const f = value => value > .00885645168 ? Math.cbrt(value) : 7.787037 * value + 16 / 116;
   const labScale = wide && bytes[8] < 4 ? 65280 / 65535 : 1;
+  // Calibrated against the Photoshop SWOP v2 reference. Lift the source
+  // black in PCS while holding the D50 white point fixed.
+  const black = profile.name === 'U.S. Web Coated (SWOP) v2' && lab ? .022 : 0;
   const coordinate = (channel, value) => tableValue(read, channel * inputSize, inputSize, value) * (n - 1);
   let at = 0;
   for (const r of linear) for (const g of linear) for (const b of linear) {
-    const X = .4360747 * r + .3850649 * g + .1430804 * b;
-    const Y = .2225045 * r + .7168786 * g + .0606169 * b;
-    const Z = .0139322 * r + .0971045 * g + .7141733 * b;
+    const X = (1 - black) * (.4360747 * r + .3850649 * g + .1430804 * b) + black * .9642;
+    const Y = (1 - black) * (.2225045 * r + .7168786 * g + .0606169 * b) + black;
+    const Z = (1 - black) * (.0139322 * r + .0971045 * g + .7141733 * b) + black * .8249;
     const fx = f(X / .9642), fy = f(Y), fz = f(Z / .8249);
     const x = coordinate(0, lab ? (116 * fy - 16) / 100 * labScale : X / 1.99997);
     const y = coordinate(1, lab ? (500 * (fx - fy) + 128) / 255 * labScale : Y / 1.99997);
