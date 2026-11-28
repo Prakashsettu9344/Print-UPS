@@ -49,6 +49,8 @@ button:disabled{opacity:.55;cursor:wait}
 <label>Black stroke (px) <input id="stroke" type="number" min="0" step=".1" value=".5" required></label>
 </div>
 <label class="check"><input id="rotate" type="checkbox" checked> Allow 90° rotation</label>
+<label class="upload">CMYK output profile <input id="icc" type="file" accept=".icc,.icm"></label>
+<p class="hint" id="iccName">Use the same CMYK profile as your Photoshop document.</p>
 <h2>Artwork</h2>
 <label class="upload">Add artwork <input id="files" type="file" accept="image/jpeg,image/png,image/webp" multiple></label>
 <p class="hint">JPG, PNG or WebP. Review the print dimensions before arranging.</p>
@@ -1389,6 +1391,106 @@ function overlayCMYK(strip, width, firstRow, rows, pieces, stroke) {
   }
 }
 
+function parseCMYKProfile(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const word = at => view.getUint32(at);
+  const signature = at => String.fromCharCode(...bytes.subarray(at, at + 4));
+  if (bytes.length < 132 || signature(36) !== 'acsp' || signature(16) !== 'CMYK' ||
+      word(0) < 132 || word(0) > bytes.length || word(128) > (word(0) - 132) / 12) {
+    throw new Error('Choose a valid CMYK ICC profile.');
+  }
+  const tags = new Map();
+  for (let i = 0; i < word(128); i++) {
+    const entry = 132 + i * 12;
+    const offset = word(entry + 4), length = word(entry + 8);
+    if (offset + length > word(0)) throw new Error('The ICC profile is incomplete.');
+    tags.set(signature(entry), {offset, length});
+  }
+  let name = 'Embedded CMYK ICC';
+  const description = tags.get('desc');
+  if (description && description.length >= 12) {
+    const {offset, length} = description;
+    if (signature(offset) === 'desc') {
+      name = new TextDecoder().decode(bytes.subarray(offset + 12, offset + 12 + Math.min(word(offset + 8), length - 12))).replace(/\0.*$/, '').trim() || name;
+    } else if (signature(offset) === 'mluc' && length >= 28) {
+      const count = word(offset + 20), start = word(offset + 24);
+      if (start + count <= length) name = new TextDecoder('utf-16be').decode(bytes.subarray(offset + start, offset + start + count)) || name;
+    }
+  }
+  const transform = tags.get('B2A1') ?? tags.get('B2A0');
+  return {bytes, name, transform, lab: signature(20) === 'Lab '};
+}
+
+function tableValue(read, start, size, value) {
+  const pos = Math.max(0, Math.min(1, value)) * (size - 1);
+  const index = Math.floor(pos);
+  const a = read(start + index);
+  return a + (read(start + Math.min(index + 1, size - 1)) - a) * (pos - index);
+}
+
+function interpolate(read, n, stride, start, x, y, z, channel) {
+  const a = Math.min(n - 2, Math.floor(x)), b = Math.min(n - 2, Math.floor(y)), c = Math.min(n - 2, Math.floor(z));
+  const dx = x - a, dy = y - b, dz = z - c;
+  const corner = start + ((a * n + b) * n + c) * stride + channel;
+  const stepX = n * n * stride, stepY = n * stride;
+  const mixZ = index => read(index) * (1 - dz) + read(index + stride) * dz;
+  return (mixZ(corner) * (1 - dy) + mixZ(corner + stepY) * dy) * (1 - dx) +
+    (mixZ(corner + stepX) * (1 - dy) + mixZ(corner + stepX + stepY) * dy) * dx;
+}
+
+function makeRGBConverter(profile) {
+  const {bytes, transform, lab} = profile;
+  if (!transform) throw new Error('This ICC profile has no RGB-to-CMYK conversion table.');
+  const {offset, length} = transform;
+  const view = new DataView(bytes.buffer, bytes.byteOffset + offset, length);
+  const type = view.getUint32(0), wide = type === 0x6d667432;
+  if (type !== 0x6d667431 && !wide) throw new Error('RGB conversion requires a CMYK ICC profile with an 8-bit or 16-bit LUT, such as SWOP v2.');
+  const n = view.getUint8(10);
+  const inputSize = wide ? view.getUint16(48) : 256;
+  const outputSize = wide ? view.getUint16(50) : 256;
+  const start = wide ? 52 : 48;
+  const clut = 3 * inputSize, outputs = clut + n ** 3 * 4;
+  if (view.getUint8(8) !== 3 || view.getUint8(9) !== 4 || Math.min(n,inputSize,outputSize) < 2 ||
+      start + (outputs + 4 * outputSize) * (wide ? 2 : 1) > length) {
+    throw new Error('Unsupported ICC conversion table.');
+  }
+  const read = wide ? i => view.getUint16(start + i * 2) / 65535 : i => view.getUint8(start + i) / 255;
+  const grid = 33;
+  const cube = new Uint8Array(grid ** 3 * 4);
+  const linear = Array.from({length: grid}, (_, i) => {
+    const value = i / (grid - 1);
+    return value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4;
+  });
+  const f = value => value > .00885645168 ? Math.cbrt(value) : 7.787037 * value + 16 / 116;
+  const labScale = wide && bytes[8] < 4 ? 65280 / 65535 : 1;
+  const coordinate = (channel, value) => tableValue(read, channel * inputSize, inputSize, value) * (n - 1);
+  let at = 0;
+  for (const r of linear) for (const g of linear) for (const b of linear) {
+    const X = .4360747 * r + .3850649 * g + .1430804 * b;
+    const Y = .2225045 * r + .7168786 * g + .0606169 * b;
+    const Z = .0139322 * r + .0971045 * g + .7141733 * b;
+    const fx = f(X / .9642), fy = f(Y), fz = f(Z / .8249);
+    const x = coordinate(0, lab ? (116 * fy - 16) / 100 * labScale : X / 1.99997);
+    const y = coordinate(1, lab ? (500 * (fx - fy) + 128) / 255 * labScale : Y / 1.99997);
+    const z = coordinate(2, lab ? (200 * (fy - fz) + 128) / 255 * labScale : Z / 1.99997);
+    for (let ink = 0; ink < 4; ink++) {
+      const value = interpolate(read, n, 4, clut, x, y, z, ink);
+      cube[at++] = Math.round(255 * tableValue(read, outputs + ink * outputSize, outputSize, value));
+    }
+  }
+  const sample = index => cube[index];
+  const scale = (grid - 1) / 255;
+  return (data, at) => {
+    const r = data[at], g = data[at + 1], b = data[at + 2];
+    if (r === 255 && g === 255 && b === 255) {
+      data.fill(0, at, at + 4);
+      return;
+    }
+    for (let ink = 0; ink < 4; ink++) data[at + ink] =
+      Math.round(interpolate(sample, grid, 4, 0, r * scale, g * scale, b * scale, ink));
+  };
+}
+
 
 const get = id => document.getElementById(id);
 const number = id => get(id).valueAsNumber;
@@ -1396,12 +1498,26 @@ const artwork = [];
 const status = get('status');
 const summary = get('summary');
 const output = get('sheets');
+let selectedProfile;
 
 function resetPreview() {
   output.replaceChildren();
   summary.textContent = artwork.length ? 'Arrange sheets to see the current layout.' : 'Add artwork to get started.';
   status.textContent = '';
 }
+
+get('icc').onchange = async event => {
+  const file = event.target.files[0];
+  selectedProfile = undefined;
+  resetPreview();
+  try {
+    if (file) selectedProfile = parseCMYKProfile(new Uint8Array(await file.arrayBuffer()));
+    get('iccName').textContent = selectedProfile?.name ?? 'Use the same CMYK profile as your Photoshop document.';
+  } catch (error) {
+    event.target.value = '';
+    get('iccName').textContent = error.message;
+  }
+};
 
 function element(tag, text) {
   const node = document.createElement(tag);
@@ -1510,7 +1626,7 @@ function draw(canvas, pieces, width, height, stroke, scale) {
   }
 }
 
-async function download(canvas, filename, ppi, pieces, stroke, profile) {
+async function download(canvas, filename, ppi, pieces, stroke, profile, convert) {
   const {width, height} = canvas;
   const rows = Math.max(1, Math.floor(1048576 / (width * 4)));
   const stripCount = Math.ceil(height / rows);
@@ -1559,14 +1675,8 @@ async function download(canvas, filename, ppi, pieces, stroke, profile) {
   for (let i = 0; i < stripCount; i++) {
     const y = i * rows;
     const rgba = ctx.getImageData(0, y, width, Math.min(rows, height - y)).data;
-    for (let j = 0; j < rgba.length; j += 4) {
-      const r = rgba[j], g = rgba[j + 1], b = rgba[j + 2];
-      const max = Math.max(r, g, b);
-      rgba[j] = max ? Math.round(255 * (max - r) / max) : 0;
-      rgba[j + 1] = max ? Math.round(255 * (max - g) / max) : 0;
-      rgba[j + 2] = max ? Math.round(255 * (max - b) / max) : 0;
-      rgba[j + 3] = 255 - max;
-    }
+    if (convert) for (let j = 0; j < rgba.length; j += 4) convert(rgba, j);
+    else rgba.fill(0);
     overlayCMYK(rgba, width, y, Math.min(rows, height - y), pieces, stroke);
     if (stripCount > 1) {
       long(offsets + i * 4, position);
@@ -1601,23 +1711,50 @@ get('settings').onsubmit = event => {
   const items = artwork.flatMap(item => Array.from({length: item.copies}, () => ({
     ...item, w: Math.max(1, Math.round(item.width * ppi)), h: Math.max(1, Math.round(item.height * ppi))
   })));
-  const {sheets, oversized} = arrange(items, width, height, gap, get('rotate').checked);
+  const groups = [];
+  const sameProfile = (a, b) => a === b ||
+    (a && b && a.length === b.length && a.every((value, i) => value === b[i]));
+  const embedded = [];
+  for (const item of artwork) {
+    if (item.profile && !embedded.some(profile => sameProfile(profile, item.profile))) embedded.push(item.profile);
+  }
+  const fallback = selectedProfile?.bytes ?? (embedded.length === 1 ? embedded[0] : undefined);
+  const needsFallback = artwork.some(item => !item.profile);
+  if (needsFallback && !fallback) {
+    status.textContent = 'Choose the CMYK ICC profile used in Photoshop for RGB or untagged artwork.';
+    return;
+  }
+  const sheets = [], oversized = [];
+  try {
+    for (const item of items) {
+      const bytes = item.profile ?? fallback;
+      let group = groups.find(candidate => sameProfile(candidate.profile.bytes, bytes));
+      if (!group) {
+        group = {profile: parseCMYKProfile(bytes), items: []};
+        groups.push(group);
+      }
+      group.items.push(item);
+    }
+    for (const group of groups) {
+      const result = arrange(group.items, width, height, gap, get('rotate').checked);
+      const convert = group.items.some(item => !item.cmyk) ? makeRGBConverter(group.profile) : null;
+      sheets.push(...result.sheets.map(sheet => ({...sheet, profile: group.profile, convert})));
+      oversized.push(...result.oversized);
+    }
+  } catch (error) {
+    status.textContent = error.message;
+    return;
+  }
   const placed = items.length - oversized.length;
   summary.textContent = `${sheets.length} sheet(s) · ${placed} of ${items.length} placed · ${width} × ${height} px · ${ppi} PPI · CMYK TIFF`;
   if (oversized.length) status.textContent = 'Too large for this sheet: ' + [...new Set(oversized)].join(', ');
-  sheets.forEach(({pieces}, index) => {
+  sheets.forEach(({pieces, profile, convert}, index) => {
     const sheet = element('article', '');
     sheet.className = 'sheet';
     const heading = element('div', '');
     const button = element('button', 'Download TIFF');
     button.type = 'button';
     const filename = `Print-UPS-${width}x${height}-${String(index + 1).padStart(2, '0')}.tif`;
-    const cmykPieces = pieces.filter(piece => piece.cmyk);
-    const firstProfile = cmykPieces[0]?.profile;
-    const profileFits = cmykPieces.every(({profile}) => profile === firstProfile ||
-      (profile && firstProfile && profile.length === firstProfile.length &&
-        profile.every((value, i) => value === firstProfile[i])));
-    const profile = profileFits ? firstProfile : null;
     button.onclick = async () => {
       button.disabled = true;
       button.textContent = 'Exporting…';
@@ -1625,7 +1762,7 @@ get('settings').onsubmit = event => {
       try {
         await new Promise(resolve => requestAnimationFrame(resolve));
         draw(canvas, pieces, width, height, stroke, 1);
-        await download(canvas, filename, ppi, pieces, stroke, profile);
+        await download(canvas, filename, ppi, pieces, stroke, profile.bytes, convert);
       } catch (error) {
         status.textContent = 'Could not export this sheet. ' + error.message;
       } finally {
@@ -1639,11 +1776,9 @@ get('settings').onsubmit = event => {
     preview.setAttribute('aria-label', pieces.map(piece => piece.name).join(', '));
     draw(preview, pieces, width, height, Math.max(stroke, stroke ? Math.max(width, height) / 960 : 0), Math.min(1, 520 / Math.max(width, height)));
     sheet.append(heading, preview);
-    if (!profileFits) {
-      const note = element("p", "Mixed CMYK profiles. Ink channels are preserved. The TIFF has no shared ICC profile.");
-      note.className = "hint";
-      sheet.append(note);
-    }
+    const note = element('p', profile.name);
+    note.className = 'hint';
+    sheet.append(note);
     output.append(sheet);
   });
 };
