@@ -1214,9 +1214,39 @@ function decode(jpegData, userOpts = {}) {
 }
 </script>
 <script type="module">function arrange(items, width, height, gap, rotate) {
+  const area = item => item.w * item.h;
+  const longSide = item => Math.max(item.w, item.h);
+  const shortSide = item => Math.min(item.w, item.h);
+  const orders = [
+    (a, b) => area(b) - area(a),
+    (a, b) => longSide(b) - longSide(a) || area(b) - area(a),
+    (a, b) => shortSide(b) - shortSide(a) || area(b) - area(a),
+    (a, b) => b.w + b.h - a.w - a.h || area(b) - area(a)
+  ];
+  let best = pack([...items].sort(orders[0]), width, height, gap, rotate, false, false, area);
+  for (const order of orders) {
+    const sorted = [...items].sort(order);
+    for (const minimizeArea of [false, true]) {
+      const trial = pack(sorted, width, height, gap, rotate, true, minimizeArea, area);
+      if (better(trial.sheets, best.sheets)) best = trial;
+    }
+  }
+  compact(best.sheets, width, height, gap, rotate, area);
+  return best;
+}
+
+function better(candidate, current) {
+  if (candidate.length !== current.length) return candidate.length < current.length;
+  for (let i = 0; i < candidate.length; i++) {
+    if (candidate[i].used !== current[i].used) return candidate[i].used > current[i].used;
+  }
+  return false;
+}
+
+function pack(items, width, height, gap, rotate, firstSheet, minimizeArea, area) {
   const sheets = [];
   const oversized = [];
-  for (const item of [...items].sort((a, b) => b.w * b.h - a.w * a.h)) {
+  for (const item of items) {
     const sizes = [{w: item.w, h: item.h, rotated: false}];
     if (rotate && item.w !== item.h) sizes.push({w: item.h, h: item.w, rotated: true});
     const fits = sizes.filter(size => size.w <= width && size.h <= height);
@@ -1232,42 +1262,88 @@ function decode(jpegData, userOpts = {}) {
           const dh = free.h - size.h - gap;
           if (dw < 0 || dh < 0) continue;
           const short = Math.min(dw, dh);
-          const long = Math.max(dw, dh);
-          if (!best || short < best.short || (short === best.short && long < best.long)) {
-            best = {sheet, short, long, placement: {...item, ...size, x: free.x, y: free.y}};
+          const score = minimizeArea ? area(free) - (size.w + gap) * (size.h + gap) : short;
+          const tie = minimizeArea ? short : Math.max(dw, dh);
+          if (!best || score < best.score || (score === best.score && tie < best.tie)) {
+            best = {sheet, score, tie, placement: {...item, ...size, x: free.x, y: free.y}};
           }
         }
       }
     }
-    sheets.forEach(consider);
+    for (const sheet of sheets) {
+      consider(sheet);
+      if (best && firstSheet) break;
+    }
     if (!best) {
-      const sheet = {free: [{x: 0, y: 0, w: width + gap, h: height + gap}], pieces: []};
+      const sheet = {free: [{x: 0, y: 0, w: width + gap, h: height + gap}], pieces: [], used: 0};
       sheets.push(sheet);
       consider(sheet);
     }
     const {sheet, placement: p} = best;
     sheet.pieces.push(p);
-    const right = p.x + p.w + gap;
-    const bottom = p.y + p.h + gap;
-    const remaining = sheet.free.flatMap(free => {
-      const fr = free.x + free.w;
-      const fb = free.y + free.h;
-      if (p.x >= fr || p.y >= fb || right <= free.x || bottom <= free.y) return [free];
-      const split = [];
-      if (p.x > free.x) split.push({...free, w: p.x - free.x});
-      if (p.y > free.y) split.push({...free, h: p.y - free.y});
-      if (right < fr) split.push({...free, x: right, w: fr - right});
-      if (bottom < fb) split.push({...free, y: bottom, h: fb - bottom});
-      return split;
-    });
-    sheet.free = remaining.filter((a, i) => !remaining.some((b, j) => {
-      if (i === j || a.x < b.x || a.y < b.y || a.x + a.w > b.x + b.w || a.y + a.h > b.y + b.h) return false;
-      return j < i || a.w !== b.w || a.h !== b.h;
-    }));
+    sheet.used += area(p);
+    occupy(sheet, p, gap);
   }
+  sheets.sort((a, b) => b.used - a.used);
   return {sheets, oversized};
 }
 
+function occupy(sheet, p, gap) {
+  const right = p.x + p.w + gap;
+  const bottom = p.y + p.h + gap;
+  const remaining = sheet.free.flatMap(free => {
+    const fr = free.x + free.w;
+    const fb = free.y + free.h;
+    if (p.x >= fr || p.y >= fb || right <= free.x || bottom <= free.y) return [free];
+    const split = [];
+    if (p.x > free.x) split.push({...free, w: p.x - free.x});
+    if (p.y > free.y) split.push({...free, h: p.y - free.y});
+    if (right < fr) split.push({...free, x: right, w: fr - right});
+    if (bottom < fb) split.push({...free, y: bottom, h: fb - bottom});
+    return split;
+  });
+  sheet.free = remaining.filter((a, i) => !remaining.some((b, j) => {
+    if (i === j || a.x < b.x || a.y < b.y || a.x + a.w > b.x + b.w || a.y + a.h > b.y + b.h) return false;
+    return j < i || a.w !== b.w || a.h !== b.h;
+  }));
+
+}
+ 
+function compact(sheets, width, height, gap, rotate, area) {
+  for (let i = 0; i < sheets.length; i++) {
+    const sheet = sheets[i];
+    sheet.free = [{x: 0, y: 0, w: width + gap, h: height + gap}];
+    for (const piece of sheet.pieces) occupy(sheet, piece, gap);
+    for (const later of sheets.slice(i + 1)) {
+      const remaining = [];
+      for (const piece of later.pieces) {
+        const orientations = [piece];
+        if (rotate && piece.w !== piece.h) {
+          orientations.push({...piece, w: piece.h, h: piece.w, rotated: !piece.rotated});
+        }
+        let placement;
+        for (const size of orientations) {
+          const free = sheet.free.find(box => size.w + gap <= box.w && size.h + gap <= box.h);
+          if (!free) continue;
+          placement = {...size, x: free.x, y: free.y};
+          break;
+        }
+        if (!placement) {
+          remaining.push(piece);
+          continue;
+        }
+        sheet.pieces.push(placement);
+        sheet.used += area(piece);
+        later.used -= area(piece);
+        occupy(sheet, placement, gap);
+      }
+      later.pieces = remaining;
+    }
+  }
+  for (let i = sheets.length - 1; i >= 0; i--) {
+    if (!sheets[i].pieces.length) sheets.splice(i, 1);
+  }
+}
 function exifMetadata(view) {
   const le = view.getUint16(0) === 0x4949;
   if (view.getUint16(2, le) !== 42) return {};
