@@ -1646,7 +1646,7 @@ get('files').onchange = async function () {
         : null;
       const image = await createImageBitmap(file);
       artwork.push({...metadata, cmyk, fallback, name: file.name, image,
-        width: image.width / density[0], height: image.height / density[1], copies: 1});
+        width: image.width / density[0], height: image.height / density[1], copies: Math.min(500, Math.max(1, Number(file.name.match(/ - (\d+)nos\.(?:jpe?g|png|webp)$/i)?.[1] ?? 1)))});
     } catch (error) {
       unreadable.push(file.name + ' (' + error.message + ')');
     }
@@ -1777,7 +1777,7 @@ get('settings').onsubmit = event => {
   })));
   const groups = [];
   const sameProfile = (a, b) => a === b ||
-    (a && b && a.length === b.length && a.every((value, i) => value === b[i]));
+    (a && b && a.length === b.length && a.every((value, i) => value === b[i] || (i === 67 && value <= 3 && b[i] <= 3)));
   const sheets = [], oversized = [];
   try {
     for (const item of items) {
