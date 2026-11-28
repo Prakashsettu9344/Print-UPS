@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Print UPS</title>
+<style>*{box-sizing:border-box}
+:root{font-family:Inter,system-ui,sans-serif;color:#182338;background:#edf1f6;accent-color:#315fe8}
+body{margin:0}
+header{display:flex;align-items:center;justify-content:space-between;padding:20px clamp(20px,5vw,72px);background:#151e31;color:#fff}
+header small{color:#a9bdff;font-weight:700;letter-spacing:.14em}
+header span{color:#ced7ea}
+h1{margin:4px 0 0;font-size:2rem}
+h2{font-size:1.125rem;margin:0 0 14px}
+main{display:grid;grid-template-columns:minmax(315px,380px) minmax(0,1fr);gap:24px;padding:24px clamp(16px,4vw,60px)}
+aside,.workspace{background:white;border:1px solid #dce3ee;border-radius:16px;padding:22px;align-self:start}
+.fields,.sizes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+label{font-weight:600;font-size:.875rem;display:block}
+input,select,button{font:inherit}
+input[type=number],select{display:block;width:100%;margin-top:5px;padding:8px;border:1px solid #aebbd0;border-radius:7px;background:white;color:inherit}
+.check{margin:15px 0 24px;display:flex;gap:8px;align-items:center}
+.upload{border:1px dashed #7390ed;background:#f1f5ff;padding:12px;border-radius:8px}
+.upload input{display:block;width:100%;margin-top:8px}
+.hint,#summary{color:#4e5d76;font-size:.9rem}
+.piece{border-top:1px solid #dce3ee;padding:12px 0}
+.piece div:first-child,.sheet div{display:flex;align-items:center;justify-content:space-between;gap:9px}
+.piece strong{overflow-wrap:anywhere;font-size:.9rem}
+button{cursor:pointer;border:1px solid #bac7db;background:white;color:#19316c;border-radius:7px;padding:7px 10px;font-weight:650}
+button:disabled{opacity:.55;cursor:wait}
+.primary{background:#2553d8;color:#fff;border:0;width:100%;padding:12px;margin-top:12px}
+#status:empty{display:none}
+#status{overflow-wrap:anywhere}
+.workspace{min-height:380px;background:#f8faff}
+.sheets{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:16px}
+.sheet{min-width:0;background:white;border:1px solid #dce3ee;border-radius:10px;padding:12px}
+.sheet canvas{display:block;margin:12px auto 0;max-width:100%;max-height:520px;object-fit:contain;background:white;outline:1px solid #aab7cb}
+@media(max-width:760px){main{grid-template-columns:1fr}}
+</style>
+<header><div><small>PRINT PRODUCTION</small><h1>Print UPS</h1></div><span>Custom sheet layout</span></header>
+<main>
+<aside>
+<form id="settings">
+<h2>Sheet settings</h2>
+<div class="fields">
+<label>Width <input id="width" type="number" min=".01" step="any" value="48" required></label>
+<label>Height <input id="height" type="number" min=".01" step="any" value="96" required></label>
+<label>Units <select id="units"><option value="1">Inches</option><option value="12">Feet</option><option value=".03937007874015748">Millimetres</option></select></label>
+<label>Resolution (PPI) <input id="ppi" type="number" min="1" max="1200" value="100" required></label>
+<label>Gap (px) <input id="gap" type="number" min="0" value="0" required></label>
+<label>Black stroke (px) <input id="stroke" type="number" min="0" step=".1" value=".5" required></label>
+</div>
+<label class="check"><input id="rotate" type="checkbox" checked> Allow 90° rotation</label>
+<h2>Artwork</h2>
+<label class="upload">Add artwork <input id="files" type="file" accept="image/jpeg,image/png,image/webp" multiple></label>
+<p class="hint">JPG, PNG or WebP. Review the print dimensions before arranging.</p>
+<div id="artwork"></div>
+<button class="primary" type="submit">Arrange sheets</button>
+<p id="status" role="status" aria-live="polite"></p>
+</form>
+</aside>
+<section class="workspace"><div class="heading"><div><h2>Sheet preview</h2><p id="summary">Add artwork to get started.</p></div></div><div id="sheets" class="sheets"></div></section>
+</main>
+<script type="module">function arrange(items, width, height, gap, rotate) {
+  const sheets = [];
+  const oversized = [];
+  for (const item of [...items].sort((a, b) => b.w * b.h - a.w * a.h)) {
+    const sizes = [{w: item.w, h: item.h, rotated: false}];
+    if (rotate && item.w !== item.h) sizes.push({w: item.h, h: item.w, rotated: true});
+    const fits = sizes.filter(size => size.w <= width && size.h <= height);
+    if (!fits.length) {
+      oversized.push(item.name);
+      continue;
+    }
+    let best;
+    function consider(sheet) {
+      for (const free of sheet.free) {
+        for (const size of fits) {
+          const dw = free.w - size.w - gap;
+          const dh = free.h - size.h - gap;
+          if (dw < 0 || dh < 0) continue;
+          const short = Math.min(dw, dh);
+          const long = Math.max(dw, dh);
+          if (!best || short < best.short || (short === best.short && long < best.long)) {
+            best = {sheet, short, long, placement: {...item, ...size, x: free.x, y: free.y}};
+          }
+        }
+      }
+    }
+    sheets.forEach(consider);
+    if (!best) {
+      const sheet = {free: [{x: 0, y: 0, w: width + gap, h: height + gap}], pieces: []};
+      sheets.push(sheet);
+      consider(sheet);
+    }
+    const {sheet, placement: p} = best;
+    sheet.pieces.push(p);
+    const right = p.x + p.w + gap;
+    const bottom = p.y + p.h + gap;
+    const remaining = sheet.free.flatMap(free => {
+      const fr = free.x + free.w;
+      const fb = free.y + free.h;
+      if (p.x >= fr || p.y >= fb || right <= free.x || bottom <= free.y) return [free];
+      const split = [];
+      if (p.x > free.x) split.push({...free, w: p.x - free.x});
+      if (p.y > free.y) split.push({...free, h: p.y - free.y});
+      if (right < fr) split.push({...free, x: right, w: fr - right});
+      if (bottom < fb) split.push({...free, y: bottom, h: fb - bottom});
+      return split;
+    });
+    sheet.free = remaining.filter((a, i) => !remaining.some((b, j) => {
+      if (i === j || a.x < b.x || a.y < b.y || a.x + a.w > b.x + b.w || a.y + a.h > b.y + b.h) return false;
+      return j < i || a.w !== b.w || a.h !== b.h;
+    }));
+  }
+  return {sheets, oversized};
+}
+
+
+const get = id => document.getElementById(id);
+const number = id => get(id).valueAsNumber;
+const artwork = [];
+const status = get('status');
+const summary = get('summary');
+const output = get('sheets');
+
+function resetPreview() {
+  output.replaceChildren();
+  summary.textContent = artwork.length ? 'Arrange sheets to see the current layout.' : 'Add artwork to get started.';
+  status.textContent = '';
+}
+
+function element(tag, text) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  return node;
+}
+
+function renderArtwork() {
+  get('artwork').replaceChildren(...artwork.map(item => {
+    const row = element('div', '');
+    row.className = 'piece';
+    const heading = element('div', '');
+    const remove = element('button', 'Remove');
+    remove.type = 'button';
+    remove.setAttribute('aria-label', 'Remove ' + item.name);
+    remove.onclick = () => {
+      artwork.splice(artwork.indexOf(item), 1);
+      item.image.close();
+      renderArtwork();
+      resetPreview();
+    };
+    heading.append(element('strong', item.name), remove);
+    const sizes = element('div', '');
+    sizes.className = 'sizes';
+    for (const [key, label] of [['width', 'Width (in)'], ['height', 'Height (in)'], ['copies', 'Copies']]) {
+      const field = element('label', label);
+      const input = element('input', '');
+      input.type = 'number';
+      input.required = true;
+      input.min = key === 'copies' ? '1' : '.001';
+      input.step = key === 'copies' ? '1' : 'any';
+      if (key === 'copies') input.max = '500';
+      input.value = item[key];
+      input.oninput = () => { item[key] = input.valueAsNumber; };
+      field.append(input);
+      sizes.append(field);
+    }
+    row.append(heading, sizes);
+    return row;
+  }));
+}
+
+function readDensity(bytes) {
+  const view = new DataView(bytes);
+  if (view.byteLength < 16) return null;
+  if (view.getUint16(0) === 0xffd8) {
+    for (let i = 2; i + 16 <= view.byteLength && view.getUint8(i) === 255;) {
+      const marker = view.getUint8(i + 1);
+      if (marker === 0xda || marker === 0xd9) break;
+      const length = view.getUint16(i + 2);
+      if (length < 2) break;
+      if (marker === 0xe0 && length >= 16 && view.getUint32(i + 4) === 0x4a464946) {
+        const unit = view.getUint8(i + 11);
+        const factor = unit === 1 ? 1 : unit === 2 ? 2.54 : 0;
+        const x = view.getUint16(i + 12) * factor;
+        const y = view.getUint16(i + 14) * factor;
+        return x && y ? [x, y] : null;
+      }
+      i += 2 + length;
+    }
+  }
+  if (view.getUint32(0) === 0x89504e47) {
+    for (let i = 8; i + 12 <= view.byteLength;) {
+      const length = view.getUint32(i);
+      if (i + length + 12 > view.byteLength) break;
+      if (length === 9 && view.getUint32(i + 4) === 0x70485973 && view.getUint8(i + 16) === 1) {
+        const x = view.getUint32(i + 8) * .0254;
+        const y = view.getUint32(i + 12) * .0254;
+        return x && y ? [x, y] : null;
+      }
+      i += length + 12;
+    }
+  }
+  return null;
+}
+
+get('files').onchange = async function () {
+  const files = [...this.files];
+  this.value = '';
+  this.disabled = true;
+  const submit = get('settings').querySelector('button[type=submit]');
+  submit.disabled = true;
+  const unreadable = [];
+  const fallback = number('ppi') || 100;
+  for (const file of files) {
+    try {
+      const density = readDensity(await file.arrayBuffer()) ?? [fallback, fallback];
+      const image = await createImageBitmap(file);
+      artwork.push({name: file.name, image, width: image.width / density[0], height: image.height / density[1], copies: 1});
+    } catch {
+      unreadable.push(file.name);
+    }
+  }
+  this.disabled = submit.disabled = false;
+  renderArtwork();
+  resetPreview();
+  if (unreadable.length) status.textContent = 'Could not open ' + unreadable.join(', ');
+};
+
+get('settings').addEventListener('input', event => {
+  if (event.target.id !== 'files') resetPreview();
+});
+
+function draw(canvas, pieces, width, height, stroke, scale) {
+  canvas.width = Math.max(1, Math.round(width * scale));
+  canvas.height = Math.max(1, Math.round(height * scale));
+  const ctx = canvas.getContext('2d', {alpha: false});
+  ctx.scale(canvas.width / width, canvas.height / height);
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, width, height);
+  ctx.imageSmoothingQuality = 'high';
+  for (const {image, x, y, w, h, rotated} of pieces) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillRect(0, 0, w, h);
+    if (rotated) {
+      ctx.translate(w, 0);
+      ctx.rotate(Math.PI / 2);
+      ctx.drawImage(image, 0, 0, h, w);
+    } else {
+      ctx.drawImage(image, 0, 0, w, h);
+    }
+    ctx.restore();
+    const line = Math.min(stroke, w / 2, h / 2);
+    if (line > 0) {
+      ctx.lineWidth = line;
+      ctx.strokeStyle = '#000';
+      ctx.strokeRect(x + line / 2, y + line / 2, w - line, h - line);
+    }
+  }
+}
+
+async function download(canvas, filename, ppi) {
+  const {width, height} = canvas;
+  const rows = Math.max(1, Math.floor(1048576 / (width * 4)));
+  const stripCount = Math.ceil(height / rows);
+  const tags = 15;
+  const bits = 8 + 2 + tags * 12 + 4;
+  const resolution = bits + 8;
+  const offsets = resolution + 8;
+  const counts = offsets + (stripCount > 1 ? stripCount * 4 : 0);
+  const start = counts + (stripCount > 1 ? stripCount * 4 : 0);
+  const header = new ArrayBuffer(start);
+  const view = new DataView(header);
+  const short = (at, value) => view.setUint16(at, value, true);
+  const long = (at, value) => view.setUint32(at, value, true);
+  short(0, 0x4949);
+  short(2, 42);
+  long(4, 8);
+  short(8, tags);
+  const entries = [
+    [256, 4, 1, width], [257, 4, 1, height],
+    [258, 3, 4, bits], [259, 3, 1, 1], [262, 3, 1, 5],
+    [273, 4, stripCount, stripCount === 1 ? start : offsets],
+    [277, 3, 1, 4], [278, 4, 1, rows],
+    [279, 4, stripCount, stripCount === 1 ? width * height * 4 : counts],
+    [282, 5, 1, resolution], [283, 5, 1, resolution],
+    [284, 3, 1, 1], [296, 3, 1, 2], [332, 3, 1, 1], [334, 3, 1, 4]
+  ];
+  entries.forEach(([tag, type, count, value], index) => {
+    const at = 10 + index * 12;
+    short(at, tag);
+    short(at + 2, type);
+    long(at + 4, count);
+    long(at + 8, value);
+  });
+  for (let i = 0; i < 4; i++) short(bits + i * 2, 8);
+  long(resolution, ppi);
+  long(resolution + 4, 1);
+  const ctx = canvas.getContext('2d');
+  const parts = [header];
+  let position = start;
+  for (let i = 0; i < stripCount; i++) {
+    const y = i * rows;
+    const rgba = ctx.getImageData(0, y, width, Math.min(rows, height - y)).data;
+    for (let j = 0; j < rgba.length; j += 4) {
+      const r = rgba[j], g = rgba[j + 1], b = rgba[j + 2];
+      const max = Math.max(r, g, b);
+      rgba[j] = max ? Math.round(255 * (max - r) / max) : 0;
+      rgba[j + 1] = max ? Math.round(255 * (max - g) / max) : 0;
+      rgba[j + 2] = max ? Math.round(255 * (max - b) / max) : 0;
+      rgba[j + 3] = 255 - max;
+    }
+    if (stripCount > 1) {
+      long(offsets + i * 4, position);
+      long(counts + i * 4, rgba.byteLength);
+    }
+    parts.push(rgba);
+    position += rgba.byteLength;
+    if (i % 8 === 7) await new Promise(resolve => setTimeout(resolve, 0));
+  }
+  const url = URL.createObjectURL(new Blob(parts, {type: 'image/tiff'}));
+  const link = element('a', '');
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+get('settings').onsubmit = event => {
+  event.preventDefault();
+  resetPreview();
+  if (!artwork.length) return;
+  const ppi = number('ppi');
+  const unit = Number(get('units').value);
+  const width = Math.round(number('width') * unit * ppi);
+  const height = Math.round(number('height') * unit * ppi);
+  const gap = number('gap');
+  const stroke = number('stroke');
+  if (Math.min(width, height) < 1 || Math.max(width, height) > 16000 || width * height > 120000000) {
+    status.textContent = 'Choose a sheet size and PPI that produce 1–16,000 pixels per side and at most 120 million pixels total.';
+    return;
+  }
+  const items = artwork.flatMap(item => Array.from({length: item.copies}, () => ({
+    ...item, w: Math.max(1, Math.round(item.width * ppi)), h: Math.max(1, Math.round(item.height * ppi))
+  })));
+  const {sheets, oversized} = arrange(items, width, height, gap, get('rotate').checked);
+  const placed = items.length - oversized.length;
+  summary.textContent = `${sheets.length} sheet(s) · ${placed} of ${items.length} placed · ${width} × ${height} px · ${ppi} PPI · CMYK TIFF`;
+  if (oversized.length) status.textContent = 'Too large for this sheet: ' + [...new Set(oversized)].join(', ');
+  sheets.forEach(({pieces}, index) => {
+    const sheet = element('article', '');
+    sheet.className = 'sheet';
+    const heading = element('div', '');
+    const button = element('button', 'Download TIFF');
+    button.type = 'button';
+    const filename = `Print-UPS-${width}x${height}-${String(index + 1).padStart(2, '0')}.tif`;
+    button.onclick = async () => {
+      button.disabled = true;
+      button.textContent = 'Exporting…';
+      const canvas = element('canvas', '');
+      try {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        draw(canvas, pieces, width, height, stroke, 1);
+        await download(canvas, filename, ppi);
+      } catch (error) {
+        status.textContent = 'Could not export this sheet. ' + error.message;
+      } finally {
+        canvas.width = canvas.height = 1;
+        button.disabled = false;
+        button.textContent = 'Download TIFF';
+      }
+    };
+    heading.append(element('strong', `Sheet ${index + 1} · ${pieces.length} pcs`), button);
+    const preview = element('canvas', '');
+    preview.setAttribute('aria-label', pieces.map(piece => piece.name).join(', '));
+    draw(preview, pieces, width, height, Math.max(stroke, stroke ? Math.max(width, height) / 960 : 0), Math.min(1, 520 / Math.max(width, height)));
+    sheet.append(heading, preview);
+    output.append(sheet);
+  });
+};
+</script>
+</html>
