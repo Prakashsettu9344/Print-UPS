@@ -1690,6 +1690,125 @@ function draw(canvas, pieces, width, height, stroke, scale) {
   }
 }
 
+function psdBytes(size, write) {
+  const bytes = new Uint8Array(size);
+  write(new DataView(bytes.buffer), bytes);
+  return bytes;
+}
+
+function psdU32(value) {
+  return psdBytes(4, view => view.setUint32(0, value));
+}
+
+function psdResource(id, payload) {
+  return [
+    psdBytes(12, (view, bytes) => {
+      bytes.set([56, 66, 73, 77]);
+      view.setUint16(4, id);
+      view.setUint32(8, payload.length);
+    }),
+    payload,
+    new Uint8Array(payload.length % 2)
+  ];
+}
+
+function psdLayerRecord(piece, index) {
+  const name = (String(index + 1).padStart(2, '0') + ' - ' + piece.name).slice(0, 255);
+  const legacy = name.replace(/[^\x20-\x7e]/g, '?');
+  const pascal = Math.ceil((legacy.length + 1) / 4) * 4;
+  const unicodeSize = 4 + name.length * 2;
+  const extra = 8 + pascal + 12 + unicodeSize;
+  return psdBytes(58 + extra, (view, bytes) => {
+    view.setInt32(0, piece.y);
+    view.setInt32(4, piece.x);
+    view.setInt32(8, piece.y + piece.h);
+    view.setInt32(12, piece.x + piece.w);
+    view.setUint16(16, 4);
+    for (let channel = 0; channel < 4; channel++) {
+      view.setInt16(18 + 6 * channel, channel);
+      view.setUint32(20 + 6 * channel, 2 + piece.w * piece.h);
+    }
+    bytes.set(new TextEncoder().encode('8BIMnorm'), 42);
+    bytes[50] = 255;
+    view.setUint32(54, extra);
+    bytes[66] = legacy.length;
+    bytes.set(new TextEncoder().encode(legacy), 67);
+    const unicode = 66 + pascal;
+    bytes.set(new TextEncoder().encode('8BIMluni'), unicode);
+    view.setUint32(unicode + 8, unicodeSize);
+    view.setUint32(unicode + 12, name.length);
+    for (let i = 0; i < name.length; i++) view.setUint16(unicode + 16 + 2*i, name.charCodeAt(i));
+  });
+}
+
+async function layeredPSD(canvas, ppi, pieces, stroke, profile, convert) {
+  const {width, height} = canvas;
+  if (pieces.length > 32767) throw new Error('Too many layers for PSD.');
+  const layerPixels = pieces.map(piece => Array.from({length: 4}, () => new Uint8Array(piece.w * piece.h)));
+  const composite = Array.from({length: 4}, () => new Uint8Array(width * height));
+  for await (const {rgba, y, count} of cmykStrips(canvas, pieces, stroke, convert)) {
+    for (let pixel = 0, source = 0; source < rgba.length; pixel++, source += 4) {
+      const dest = y * width + pixel;
+      for (let ink = 0; ink < 4; ink++) composite[ink][dest] = 255 - rgba[source + ink];
+    }
+    pieces.forEach((piece, index) => {
+      const top = Math.max(y, piece.y);
+      const bottom = Math.min(y + count, piece.y + piece.h);
+      const channels = layerPixels[index];
+      for (let row = top; row < bottom; row++) {
+        const src = row * width + piece.x;
+        const dest = (row - piece.y) * piece.w;
+        for (let ink = 0; ink < 4; ink++) channels[ink].set(composite[ink].subarray(src, src + piece.w), dest);
+      }
+    });
+  }
+
+  const header = psdBytes(26, (view, bytes) => {
+    bytes.set([56, 66, 80, 83]);
+    view.setUint16(4, 1);
+    view.setUint16(12, 4);
+    view.setUint32(14, height);
+    view.setUint32(18, width);
+    view.setUint16(22, 8);
+    view.setUint16(24, 4);
+  });
+  const resolution = psdBytes(16, view => {
+    for (const offset of [0, 8]) {
+      view.setUint32(offset, ppi * 65536);
+      view.setUint16(offset + 4, 1);
+      view.setUint16(offset + 6, 1);
+    }
+  });
+  const resources = [...psdResource(1005, resolution), ...psdResource(1039, profile)];
+  const records = pieces.map(psdLayerRecord);
+  const raw = new Uint8Array(2);
+  const planes = layerPixels.flatMap(channels => channels.flatMap(channel => [raw, channel]));
+  const layerCount = psdBytes(2, view => view.setInt16(0, pieces.length));
+  const layerSize = 2 + [...records, ...planes].reduce((size, bytes) => size + bytes.length, 0);
+  const padding = new Uint8Array(layerSize % 2);
+  const layerLength = layerSize + padding.length;
+  return new Blob([
+    header, psdU32(0), psdU32(resources.reduce((size, bytes) => size + bytes.length, 0)),
+    ...resources, psdU32(layerLength + 8), psdU32(layerLength),
+    layerCount, ...records, ...planes, padding, psdU32(0), raw, ...composite
+  ], {type: 'image/vnd.adobe.photoshop'});
+}
+
+async function* cmykStrips(canvas, pieces, stroke, convert) {
+  const {width, height} = canvas;
+  const rows = Math.max(1, Math.floor(1048576 / (width * 4)));
+  const ctx = canvas.getContext('2d');
+  for (let y = 0, i = 0; y < height; y += rows, i++) {
+    const count = Math.min(rows, height - y);
+    const rgba = ctx.getImageData(0, y, width, count).data;
+    if (convert) for (let j = 0; j < rgba.length; j += 4) convert(rgba, j);
+    else rgba.fill(0);
+    overlayCMYK(rgba, width, y, count, pieces, stroke);
+    yield {rgba, y, count};
+    if (i % 8 === 7) await new Promise(resolve => setTimeout(resolve, 0));
+  }
+}
+
 async function download(canvas, filename, ppi, pieces, stroke, profile, convert) {
   const {width, height} = canvas;
   const rows = Math.max(1, Math.floor(1048576 / (width * 4)));
@@ -1733,24 +1852,23 @@ async function download(canvas, filename, ppi, pieces, stroke, profile, convert)
   for (let i = 0; i < 4; i++) short(bits + i * 2, 8);
   long(resolution, ppi);
   long(resolution + 4, 1);
-  const ctx = canvas.getContext('2d');
   const parts = [header];
   let position = start;
-  for (let i = 0; i < stripCount; i++) {
-    const y = i * rows;
-    const rgba = ctx.getImageData(0, y, width, Math.min(rows, height - y)).data;
-    if (convert) for (let j = 0; j < rgba.length; j += 4) convert(rgba, j);
-    else rgba.fill(0);
-    overlayCMYK(rgba, width, y, Math.min(rows, height - y), pieces, stroke);
+  let i = 0;
+  for await (const {rgba} of cmykStrips(canvas, pieces, stroke, convert)) {
     if (stripCount > 1) {
       long(offsets + i * 4, position);
       long(counts + i * 4, rgba.byteLength);
     }
     parts.push(rgba);
     position += rgba.byteLength;
-    if (i % 8 === 7) await new Promise(resolve => setTimeout(resolve, 0));
+    i++;
   }
-  const url = URL.createObjectURL(new Blob(parts, {type: 'image/tiff'}));
+  saveBlob(new Blob(parts, {type: 'image/tiff'}), filename);
+}
+
+function saveBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
   const link = element('a', '');
   link.href = url;
   link.download = filename;
@@ -1800,32 +1918,47 @@ get('settings').onsubmit = event => {
     return;
   }
   const placed = items.length - oversized.length;
-  summary.textContent = `${sheets.length} sheet(s) · ${placed} of ${items.length} placed · ${width} × ${height} px · ${ppi} PPI · CMYK TIFF`;
+  summary.textContent = `${sheets.length} sheet(s) · ${placed} of ${items.length} placed · ${width} × ${height} px · ${ppi} PPI · CMYK`;
   if (oversized.length) status.textContent = 'Too large for this sheet: ' + [...new Set(oversized)].join(', ');
   sheets.forEach(({pieces, profile, convert}, index) => {
     const sheet = element('article', '');
     sheet.className = 'sheet';
     const heading = element('div', '');
-    const button = element('button', 'Download TIFF');
-    button.type = 'button';
-    const filename = `Print-UPS-${width}x${height}-${String(index + 1).padStart(2, '0')}.tif`;
-    button.onclick = async () => {
-      button.disabled = true;
-      button.textContent = 'Exporting…';
-      const canvas = element('canvas', '');
-      try {
-        await new Promise(resolve => requestAnimationFrame(resolve));
-        draw(canvas, pieces, width, height, stroke, 1);
-        await download(canvas, filename, ppi, pieces, stroke, profile.bytes, convert);
-      } catch (error) {
-        status.textContent = 'Could not export this sheet. ' + error.message;
-      } finally {
-        canvas.width = canvas.height = 1;
-        button.disabled = false;
-        button.textContent = 'Download TIFF';
-      }
-    };
-    heading.append(element('strong', `Sheet ${index + 1} · ${pieces.length} pcs`), button);
+    const controls = element('div', '');
+    controls.style.flexWrap = 'wrap';
+    const tiff = element('button', 'Download TIFF');
+    const psd = element('button', 'Download Layered PSD');
+    const base = `Print-UPS-${width}x${height}-${String(index + 1).padStart(2, '0')}`;
+    for (const [button, format] of [[tiff, 'tif'], [psd, 'psd']]) {
+      button.type = 'button';
+      const label = button.textContent;
+      button.onclick = async () => {
+        if (output.dataset.exporting) return;
+        output.dataset.exporting = 'true';
+        tiff.disabled = psd.disabled = true;
+        button.textContent = 'Exporting…';
+        const canvas = element('canvas', '');
+        try {
+          await new Promise(resolve => requestAnimationFrame(resolve));
+          draw(canvas, pieces, width, height, stroke, 1);
+          if (format === 'psd') {
+            saveBlob(await layeredPSD(canvas, ppi, pieces, stroke, profile.bytes, convert), base + '.psd');
+          } else {
+            await download(canvas, base + '.tif', ppi, pieces, stroke, profile.bytes, convert);
+          }
+        } catch (error) {
+          status.textContent = 'Could not export this sheet. ' + error.message;
+        } finally {
+          canvas.width = canvas.height = 1;
+          delete output.dataset.exporting;
+          tiff.disabled = psd.disabled = false;
+          button.textContent = label;
+        }
+      };
+    }
+    controls.append(tiff, psd);
+    heading.style.flexWrap = 'wrap';
+    heading.append(element('strong', `Sheet ${index + 1} · ${pieces.length} pcs`), controls);
     const preview = element('canvas', '');
     preview.setAttribute('aria-label', pieces.map(piece => piece.name).join(', '));
     draw(preview, pieces, width, height, Math.max(stroke, stroke ? Math.max(width, height) / 960 : 0), Math.min(1, 520 / Math.max(width, height)));
