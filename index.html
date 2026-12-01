@@ -1718,22 +1718,22 @@ function psdLayerRecord(piece, index) {
   const pascal = Math.ceil((legacy.length + 1) / 4) * 4;
   const unicodeSize = 4 + name.length * 2;
   const extra = 8 + pascal + 12 + unicodeSize;
-  return psdBytes(58 + extra, (view, bytes) => {
+  return psdBytes(64 + extra, (view, bytes) => {
     view.setInt32(0, piece.y);
     view.setInt32(4, piece.x);
     view.setInt32(8, piece.y + piece.h);
     view.setInt32(12, piece.x + piece.w);
-    view.setUint16(16, 4);
-    for (let channel = 0; channel < 4; channel++) {
-      view.setInt16(18 + 6 * channel, channel);
+    view.setUint16(16, 5);
+    for (let channel = 0; channel < 5; channel++) {
+      view.setInt16(18 + 6 * channel, channel === 4 ? -1 : channel);
       view.setUint32(20 + 6 * channel, 2 + piece.w * piece.h);
     }
-    bytes.set(new TextEncoder().encode('8BIMnorm'), 42);
-    bytes[50] = 255;
-    view.setUint32(54, extra);
-    bytes[66] = legacy.length;
-    bytes.set(new TextEncoder().encode(legacy), 67);
-    const unicode = 66 + pascal;
+    bytes.set(new TextEncoder().encode('8BIMnorm'), 48);
+    bytes[56] = 255;
+    view.setUint32(60, extra);
+    bytes[72] = legacy.length;
+    bytes.set(new TextEncoder().encode(legacy), 73);
+    const unicode = 72 + pascal;
     bytes.set(new TextEncoder().encode('8BIMluni'), unicode);
     view.setUint32(unicode + 8, unicodeSize);
     view.setUint32(unicode + 12, name.length);
@@ -1744,8 +1744,12 @@ function psdLayerRecord(piece, index) {
 async function layeredPSD(canvas, ppi, pieces, stroke, profile, convert) {
   const {width, height} = canvas;
   if (pieces.length > 32767) throw new Error('Too many layers for PSD.');
-  const layerPixels = pieces.map(piece => Array.from({length: 4}, () => new Uint8Array(piece.w * piece.h)));
-  const composite = Array.from({length: 4}, () => new Uint8Array(width * height));
+  const layerPixels = pieces.map(piece => Array.from({length: 5}, (_, channel) => {
+    const plane = new Uint8Array(piece.w * piece.h);
+    if (channel === 4) plane.fill(255);
+    return plane;
+  }));
+  const composite = Array.from({length: 5}, () => new Uint8Array(width * height));
   for await (const {rgba, y, count} of cmykStrips(canvas, pieces, stroke, convert)) {
     for (let pixel = 0, source = 0; source < rgba.length; pixel++, source += 4) {
       const dest = y * width + pixel;
@@ -1758,6 +1762,7 @@ async function layeredPSD(canvas, ppi, pieces, stroke, profile, convert) {
       for (let row = top; row < bottom; row++) {
         const src = row * width + piece.x;
         const dest = (row - piece.y) * piece.w;
+        composite[4].fill(255, src, src + piece.w);
         for (let ink = 0; ink < 4; ink++) channels[ink].set(composite[ink].subarray(src, src + piece.w), dest);
       }
     });
@@ -1766,7 +1771,7 @@ async function layeredPSD(canvas, ppi, pieces, stroke, profile, convert) {
   const header = psdBytes(26, (view, bytes) => {
     bytes.set([56, 66, 80, 83]);
     view.setUint16(4, 1);
-    view.setUint16(12, 4);
+    view.setUint16(12, 5);
     view.setUint32(14, height);
     view.setUint32(18, width);
     view.setUint16(22, 8);
@@ -1783,7 +1788,7 @@ async function layeredPSD(canvas, ppi, pieces, stroke, profile, convert) {
   const records = pieces.map(psdLayerRecord);
   const raw = new Uint8Array(2);
   const planes = layerPixels.flatMap(channels => channels.flatMap(channel => [raw, channel]));
-  const layerCount = psdBytes(2, view => view.setInt16(0, pieces.length));
+  const layerCount = psdBytes(2, view => view.setInt16(0, -pieces.length));
   const layerSize = 2 + [...records, ...planes].reduce((size, bytes) => size + bytes.length, 0);
   const padding = new Uint8Array(layerSize % 2);
   const layerLength = layerSize + padding.length;
